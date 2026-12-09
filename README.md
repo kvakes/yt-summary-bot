@@ -4,7 +4,7 @@ A Telegram bot that summarizes YouTube videos. Send a link, pay a small Telegram
 fee, get a summary: TL;DR, key points and clickable timestamps to the main moments.
 
 - **Bring your own key.** Each user pastes their own API key for Anthropic (Claude), Google
-  Gemini or OpenRouter, so the AI costs go to their own account. The bot recognises the
+  Gemini, OpenRouter or OpenAI, so the AI costs go to their own account. The bot recognises the
   provider from the key, checks it, stores it encrypted (Fernet, `KEY_ENCRYPTION_SECRET`)
   and deletes the message that contained it. `/model` picks the model, `/forgetkey` deletes
   the key.
@@ -47,7 +47,12 @@ Default: 5 ⭐ per summary, first one free per user, 4 hour max. Set
 
 Default models when a key is added: `claude-opus-5-5` (Anthropic), `gemini-flash-latest`
 (Gemini, falling back to the newest Flash model the key can use) and
-`anthropic/claude-opus-5.5` (OpenRouter). A 1-hour video is roughly 15k input tokens.
+`anthropic/claude-opus-5.5` (OpenRouter) and `gpt-6.2-sol` (OpenAI, falling back to the
+newest Sol model the key can use). A 1-hour video is roughly 15k input tokens.
+
+A Claude or ChatGPT subscription doesn't include API access: the APIs are separate
+pay-as-you-go accounts (console.anthropic.com, platform.openai.com). Gemini's free tier is
+the no-cost option.
 
 Stars collect in the bot's balance. Telegram lets you withdraw them through Fragment after
 a holding period and above a minimum balance, or spend them on Telegram ads.

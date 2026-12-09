@@ -1,4 +1,4 @@
-"""The AI providers a user can bring their own key for: Anthropic, Google Gemini, OpenRouter.
+"""The AI providers a user can bring their own key for: Anthropic, Google Gemini, OpenRouter, OpenAI.
 
 Each provider can: recognise its keys, check a key, check a model name, and run one
 system + user prompt, returning text and token counts. Errors come back as ProviderError
@@ -220,7 +220,79 @@ class OpenRouter:
         return Result(text, data.get("model", model), u.get("prompt_tokens", 0), u.get("completion_tokens", 0))
 
 
-PROVIDERS = {p.name: p for p in (Anthropic(), Gemini(), OpenRouter())}
+# ---------------------------------------------------------------- OpenAI
+
+class OpenAI:
+    name = "OpenAI"
+    # sk-proj-…, sk-svcacct-… or legacy sk-…; not Anthropic's sk-ant- or OpenRouter's sk-or-
+    key_re = re.compile(r"sk-(?!ant-|or-)[A-Za-z0-9_\-]{20,}")
+    default_model = os.environ.get("OPENAI_DEFAULT_MODEL", "gpt-6.2-sol")
+    examples = "gpt-6.2-sol, gpt-6.2-astra, gpt-6-luna"
+    base = "https://api.openai.com/v1"
+    # plain text models, e.g. gpt-6.2-sol or gpt-5.5 (not -pro, -codex, -image, audio…)
+    _text_model = re.compile(r"gpt-[\d.]+(-(sol|terra|astra|luna))?")
+
+    def _h(self, key):
+        return {"Authorization": f"Bearer {key}"}
+
+    async def _models(self, key) -> list[dict]:
+        try:
+            async with aiohttp.ClientSession(timeout=TIMEOUT) as s:
+                async with s.get(f"{self.base}/models", headers=self._h(key)) as r:
+                    data = await r.json(content_type=None)
+                    if r.status != 200:
+                        raise _http_error(self.name, r.status, str(data.get("error", {}).get("message", data)))
+        except aiohttp.ClientError:
+            raise ProviderError("couldn't reach OpenAI")
+        return data.get("data", [])
+
+    async def check_key(self, key: str) -> str:
+        models = await self._models(key)
+        ids = {m["id"] for m in models}
+        if self.default_model in ids:
+            return self.default_model
+        # otherwise the newest mid-tier ("sol") model, then the newest plain text model
+        for pattern in (r"gpt-[\d.]+-sol", self._text_model.pattern):
+            cands = [m for m in models if re.fullmatch(pattern, m["id"])]
+            if cands:
+                return max(cands, key=lambda m: m.get("created", 0))["id"]
+        raise ProviderError("your OpenAI key works but can't use any GPT text models")
+
+    async def check_model(self, key: str, model: str) -> str:
+        if model not in {m["id"] for m in await self._models(key)}:
+            raise ProviderError(f"OpenAI has no model called {model} for your key. Examples: {self.examples}")
+        return model
+
+    async def run(self, key: str, model: str, system: str, user: str) -> Result:
+        body = {"model": model, "instructions": system, "input": user, "max_output_tokens": 16000}
+        try:
+            async with aiohttp.ClientSession(timeout=TIMEOUT) as s:
+                async with s.post(f"{self.base}/responses", json=body, headers=self._h(key)) as r:
+                    data = await r.json(content_type=None)
+                    if r.status != 200:
+                        raise _http_error(self.name, r.status, str((data.get("error") or {}).get("message", data)))
+        except aiohttp.ClientError:
+            raise ProviderError("couldn't reach OpenAI")
+        texts, refusal = [], None
+        for item in data.get("output", []):
+            if item.get("type") != "message":
+                continue  # reasoning items etc.
+            for c in item.get("content", []):
+                if c.get("type") == "output_text":
+                    texts.append(c.get("text", ""))
+                elif c.get("type") == "refusal":
+                    refusal = c.get("refusal")
+        text = "".join(texts).strip()
+        if not text:
+            if refusal:
+                raise ProviderError("the model declined to summarize this video")
+            reason = (data.get("incomplete_details") or {}).get("reason") or data.get("status")
+            raise ProviderError(f"OpenAI returned an empty answer ({reason})")
+        u = data.get("usage") or {}
+        return Result(text, data.get("model", model), u.get("input_tokens", 0), u.get("output_tokens", 0))
+
+
+PROVIDERS = {p.name: p for p in (Anthropic(), Gemini(), OpenRouter(), OpenAI())}
 
 
 def detect(text: str):

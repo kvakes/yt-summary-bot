@@ -1,6 +1,6 @@
 """Telegram bot: send a YouTube link, pay a small Telegram Stars fee, get a summary.
 
-Each user brings their own AI API key (Anthropic, Gemini or OpenRouter), so they pay
+Each user brings their own AI API key (Anthropic, Gemini, OpenRouter or OpenAI), so they pay
 the model costs; the Stars fee is for the service.
 
 Flow: link -> fetch captions (free check) -> invoice in XTR -> pre_checkout_query
@@ -177,6 +177,9 @@ class Bot:
                            "• Anthropic (Claude): console.anthropic.com → API keys\n"
                            "• Google Gemini: aistudio.google.com → Get API key (has a free tier)\n"
                            "• OpenRouter, one key for most models: openrouter.ai → Keys\n"
+                           "• OpenAI (GPT): platform.openai.com → API keys\n"
+                           "(A Claude or ChatGPT subscription doesn't include an API key; the API "
+                           "is a separate pay-as-you-go account. Gemini is the free option.)\n"
                            "Just paste it here. I store it encrypted and delete your message.")
             await self.send(chat_id,
                 "Send me a YouTube link and I'll tell you what's in the video: a short summary, "
@@ -191,8 +194,8 @@ class Bot:
         elif cmd == "/key":
             await self.send(chat_id,
                 (f"Current key: {user['provider']} (model {user['model']}). " if user["provider"] else "No key set. ")
-                + "To set one, paste an Anthropic (sk-ant-…), Gemini (AIza…) or OpenRouter (sk-or-…) "
-                  "API key as a message. /forgetkey deletes it.")
+                + "To set one, paste an Anthropic (sk-ant-…), Gemini (AIza…), OpenRouter (sk-or-…) "
+                  "or OpenAI (sk-…) API key as a message. /forgetkey deletes it.")
         elif cmd == "/forgetkey":
             self.db.forget_key(uid)
             await self.send(chat_id, "🗑 Your API key is deleted from the bot.")
@@ -318,8 +321,8 @@ class Bot:
     async def request(self, msg: dict, user, url: str):
         chat_id, uid = msg["chat"]["id"], user["id"]
         if not user["provider"] or not self.db.api_key(user):
-            await self.send(chat_id, "First send me your own AI API key (Anthropic, Gemini or "
-                                     "OpenRouter); /start explains where to get one.",
+            await self.send(chat_id, "First send me your own AI API key (Anthropic, Gemini, "
+                                     "OpenRouter or OpenAI); /start explains where to get one.",
                             reply_to=msg["message_id"])
             return
         status = await self.send(chat_id, "🔎 Checking the video…", reply_to=msg["message_id"])
