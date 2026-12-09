@@ -1,8 +1,10 @@
-"""SQLite storage: users, paid jobs, and a cache of finished summaries."""
+"""SQLite storage: users (with their encrypted API keys), paid jobs, and a summary cache."""
 
 import sqlite3
 import time
 from pathlib import Path
+
+from cryptography.fernet import Fernet, InvalidToken
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -10,6 +12,9 @@ CREATE TABLE IF NOT EXISTS users (
     name TEXT,
     lang TEXT,              -- summary language override (NULL = Telegram's)
     free_used INTEGER NOT NULL DEFAULT 0,
+    provider TEXT,          -- Anthropic | Gemini | OpenRouter
+    api_key BLOB,           -- Fernet-encrypted with KEY_ENCRYPTION_SECRET
+    model TEXT,
     created REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS jobs (
@@ -22,6 +27,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     title TEXT NOT NULL,
     duration INTEGER NOT NULL,
     lang TEXT NOT NULL,
+    provider TEXT,
+    model TEXT,
     price INTEGER NOT NULL, -- stars; 0 for free
     status TEXT NOT NULL,   -- pending | paid | done | failed | refunded
     charge_id TEXT,         -- telegram_payment_charge_id
@@ -33,18 +40,19 @@ CREATE INDEX IF NOT EXISTS jobs_charge ON jobs(charge_id);
 CREATE TABLE IF NOT EXISTS summaries (
     video_id TEXT NOT NULL,
     lang TEXT NOT NULL,
+    model TEXT NOT NULL,
     text TEXT NOT NULL,
-    model TEXT,
     input_tokens INTEGER,
     output_tokens INTEGER,
     created REAL NOT NULL,
-    PRIMARY KEY (video_id, lang)
+    PRIMARY KEY (video_id, lang, model)
 );
 """
 
 
 class DB:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, fernet: Fernet):
+        self.f = fernet
         self.c = sqlite3.connect(path, isolation_level=None)  # autocommit
         self.c.row_factory = sqlite3.Row
         self.c.execute("PRAGMA journal_mode=WAL")
@@ -60,6 +68,24 @@ class DB:
 
     def set_lang(self, uid: int, lang: str | None):
         self.c.execute("UPDATE users SET lang=? WHERE id=?", (lang, uid))
+
+    def set_key(self, uid: int, provider: str, key: str, model: str):
+        self.c.execute("UPDATE users SET provider=?, api_key=?, model=? WHERE id=?",
+                       (provider, self.f.encrypt(key.encode()), model, uid))
+
+    def set_model(self, uid: int, model: str):
+        self.c.execute("UPDATE users SET model=? WHERE id=?", (model, uid))
+
+    def forget_key(self, uid: int):
+        self.c.execute("UPDATE users SET provider=NULL, api_key=NULL, model=NULL WHERE id=?", (uid,))
+
+    def api_key(self, user: sqlite3.Row) -> str | None:
+        if not user["api_key"]:
+            return None
+        try:
+            return self.f.decrypt(user["api_key"]).decode()
+        except InvalidToken:  # KEY_ENCRYPTION_SECRET changed
+            return None
 
     def use_free(self, uid: int):
         self.c.execute("UPDATE users SET free_used=free_used+1 WHERE id=?", (uid,))
@@ -96,8 +122,7 @@ class DB:
             "stars": q("SELECT COALESCE(SUM(price),0) FROM jobs WHERE status='done'"),
             "refunded": q("SELECT COUNT(*) FROM jobs WHERE status='refunded'"),
             "failed": q("SELECT COUNT(*) FROM jobs WHERE status='failed'"),
-            "in_tok": q("SELECT COALESCE(SUM(input_tokens),0) FROM summaries"),
-            "out_tok": q("SELECT COALESCE(SUM(output_tokens),0) FROM summaries"),
+            "with_key": q("SELECT COUNT(*) FROM users WHERE api_key IS NOT NULL"),
         }
 
     def recent_paid(self, limit=10) -> list[sqlite3.Row]:
@@ -106,12 +131,12 @@ class DB:
             "WHERE j.charge_id IS NOT NULL ORDER BY j.updated DESC LIMIT ?", (limit,)).fetchall()
 
     # summary cache
-    def summary(self, video_id: str, lang: str) -> str | None:
-        r = self.c.execute("SELECT text FROM summaries WHERE video_id=? AND lang=?",
-                           (video_id, lang.lower())).fetchone()
+    def summary(self, video_id: str, lang: str, model: str) -> str | None:
+        r = self.c.execute("SELECT text FROM summaries WHERE video_id=? AND lang=? AND model=?",
+                           (video_id, lang.lower(), model)).fetchone()
         return r["text"] if r else None
 
-    def save_summary(self, video_id, lang, text, model, in_tok, out_tok):
+    def save_summary(self, video_id, lang, model, text, in_tok, out_tok):
         self.c.execute(
             "INSERT OR REPLACE INTO summaries VALUES(?,?,?,?,?,?,?)",
-            (video_id, lang.lower(), text, model, in_tok, out_tok, time.time()))
+            (video_id, lang.lower(), model, text, in_tok, out_tok, time.time()))

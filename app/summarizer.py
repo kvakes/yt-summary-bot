@@ -1,16 +1,10 @@
-"""Turn a transcript into a Telegram-ready summary with Claude."""
+"""Turn a transcript into a Telegram-ready summary with the user's chosen model."""
 
 import html
-import os
 import re
-from dataclasses import dataclass
 
-import anthropic
-
+from providers import ProviderError, Result
 from youtube import Video, fmt_ts
-
-MODEL = os.environ.get("CLAUDE_MODEL", "claude-opus-5-5")
-EFFORT = os.environ.get("CLAUDE_EFFORT", "medium")
 
 SYSTEM = """You summarize YouTube videos for people who want to know what a video says without watching it. You get the video's title, channel and a timestamped transcript taken from its captions (often auto-generated, so expect misheard words and missing punctuation; infer the intended words from context).
 
@@ -37,22 +31,8 @@ Add a short **Worth noting** section only if there is something the viewer shoul
 Scale length to the video: a few short bullets for a 5-minute clip, up to roughly 600 words for a multi-hour podcast. Don't pad. Don't open with "This video" filler or end with a closing remark."""
 
 
-class SummaryError(Exception):
-    pass
-
-
-@dataclass
-class Summary:
-    text: str  # Claude's plain text output
-    model: str
-    input_tokens: int
-    output_tokens: int
-
-
-client = anthropic.AsyncAnthropic(max_retries=3)
-
-
-async def summarize(video: Video, language: str) -> Summary:
+async def summarize(video: Video, language: str, provider, key: str, model: str) -> Result:
+    """Raises providers.ProviderError with a user-facing message."""
     user = (
         f"Title: {video.title}\n"
         f"Channel: {video.channel}\n"
@@ -61,27 +41,10 @@ async def summarize(video: Video, language: str) -> Summary:
         f"<transcript>\n{video.transcript}\n</transcript>\n\n"
         f"Write the summary in this language: {language}."
     )
-    try:
-        resp = await client.beta.messages.create(
-            model=MODEL,
-            max_tokens=16000,
-            system=SYSTEM,
-            messages=[{"role": "user", "content": user}],
-            output_config={"effort": EFFORT},
-            betas=["server-side-fallback-2026-07-01"],
-            fallbacks="default",  # if the model declines, retry on a fallback model
-        )
-    except anthropic.APIStatusError as e:
-        raise SummaryError(f"Claude API error {e.status_code}: {e.message}") from e
-    except anthropic.APIConnectionError as e:
-        raise SummaryError("Couldn't reach the Claude API") from e
-
-    if resp.stop_reason == "refusal":
-        raise SummaryError("The model declined to summarize this video")
-    text = "".join(b.text for b in resp.content if b.type == "text").strip()
-    if not text:
-        raise SummaryError(f"Empty response (stop_reason={resp.stop_reason})")
-    return Summary(text, resp.model, resp.usage.input_tokens, resp.usage.output_tokens)
+    res = await provider.run(key, model, SYSTEM, user)
+    if not res.text:
+        raise ProviderError("the model returned an empty answer")
+    return res
 
 
 # ---------------------------------------------------------------- Telegram rendering

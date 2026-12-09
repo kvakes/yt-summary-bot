@@ -1,8 +1,11 @@
-"""Telegram bot: send a YouTube link, pay in Telegram Stars, get a summary.
+"""Telegram bot: send a YouTube link, pay a small Telegram Stars fee, get a summary.
+
+Each user brings their own AI API key (Anthropic, Gemini or OpenRouter), so they pay
+the model costs; the Stars fee is for the service.
 
 Flow: link -> fetch captions (free check) -> invoice in XTR -> pre_checkout_query
-(validated) -> successful_payment -> Claude summary -> reply. If anything fails
-after payment, the stars are refunded automatically.
+(validated) -> successful_payment -> summary with the user's key -> reply. If anything
+fails after payment, the stars are refunded automatically.
 """
 
 import asyncio
@@ -16,10 +19,12 @@ import time
 from pathlib import Path
 
 import aiohttp
+from cryptography.fernet import Fernet
 
 import youtube
 from db import DB
-from summarizer import (MODEL, SummaryError, header_html, split_message, summarize, to_html)
+from providers import PROVIDERS, ProviderError, detect
+from summarizer import header_html, split_message, summarize, to_html
 
 log = logging.getLogger("ytsum")
 
@@ -31,8 +36,8 @@ def _ids(name: str) -> set[int]:
 BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 ADMINS = _ids("ADMIN_USER_IDS")              # free, plus /stats and /refund
 ALLOWED = _ids("ALLOWED_USER_IDS")           # empty = anyone may use the bot
-PRICE = int(os.environ.get("PRICE_STARS", "20"))                       # up to 1 hour
-PRICE_EXTRA_HOUR = int(os.environ.get("PRICE_STARS_PER_EXTRA_HOUR", "10"))
+PRICE = int(os.environ.get("PRICE_STARS", "5"))                        # up to 1 hour
+PRICE_EXTRA_HOUR = int(os.environ.get("PRICE_STARS_PER_EXTRA_HOUR", "0"))
 MAX_HOURS = float(os.environ.get("MAX_DURATION_HOURS", "4"))
 FREE_SUMMARIES = int(os.environ.get("FREE_SUMMARIES", "1"))           # per new user
 SUPPORT = os.environ.get("SUPPORT_CONTACT", "the bot's owner")
@@ -55,6 +60,8 @@ def price_for(duration: int) -> int:
 
 
 def price_table() -> str:
+    if PRICE_EXTRA_HOUR == 0:
+        return f"{PRICE} ⭐ per summary"
     rows = [f"• up to 1 h: {PRICE} ⭐"]
     for h in range(2, math.ceil(MAX_HOURS) + 1):
         rows.append(f"• up to {h} h: {PRICE + (h - 1) * PRICE_EXTRA_HOUR} ⭐")
@@ -146,6 +153,11 @@ class Bot:
             return
 
         user = self.db.touch_user(uid, frm.get("username") or frm.get("first_name") or "")
+        if found := detect(text):
+            # never leave a key sitting in the chat history
+            await self.delete(chat_id, msg["message_id"])
+            await self.cmd_key(chat_id, uid, *found)
+            return
         cmd, _, arg = text.partition(" ")
         cmd = cmd.split("@")[0].lower()
         arg = arg.strip()
@@ -158,15 +170,34 @@ class Bot:
             elif free_left:
                 free = ("\n\nYour next summary is free." if free_left == 1
                         else f"\n\nYour next {free_left} summaries are free.")
+            if user["provider"]:
+                keyline = f"Your key: {user['provider']}, model {user['model']} (/key, /model)."
+            else:
+                keyline = ("First, send me an API key of your own; the AI costs go to your account:\n"
+                           "• Anthropic (Claude): console.anthropic.com → API keys\n"
+                           "• Google Gemini: aistudio.google.com → Get API key (has a free tier)\n"
+                           "• OpenRouter, one key for most models: openrouter.ai → Keys\n"
+                           "Just paste it here. I store it encrypted and delete your message.")
             await self.send(chat_id,
                 "Send me a YouTube link and I'll tell you what's in the video: a short summary, "
                 "the key points and clickable timestamps.\n\n"
-                f"Price, paid with Telegram Stars:\n{price_table()}{free}\n\n"
+                f"{keyline}\n\n"
+                f"Fee, paid with Telegram Stars: {price_table()}{free}\n\n"
                 f"Summaries are written in {self.lang_name(self.lang_for(user, frm))}. "
                 "Change it with /lang, e.g. /lang German.\n\n"
                 "I read the video's captions, so videos without captions can't be summarized "
                 "(you're told before paying). If something fails after you've paid, "
                 "your stars are refunded automatically. Help: /paysupport")
+        elif cmd == "/key":
+            await self.send(chat_id,
+                (f"Current key: {user['provider']} (model {user['model']}). " if user["provider"] else "No key set. ")
+                + "To set one, paste an Anthropic (sk-ant-…), Gemini (AIza…) or OpenRouter (sk-or-…) "
+                  "API key as a message. /forgetkey deletes it.")
+        elif cmd == "/forgetkey":
+            self.db.forget_key(uid)
+            await self.send(chat_id, "🗑 Your API key is deleted from the bot.")
+        elif cmd == "/model":
+            await self.cmd_model(chat_id, uid, user, arg)
         elif cmd == "/lang":
             await self.cmd_lang(chat_id, uid, user, frm, arg)
         elif cmd == "/paysupport":
@@ -176,9 +207,11 @@ class Bot:
                 "video link and roughly when you paid.")
         elif cmd == "/terms":
             await self.send(chat_id,
-                "You pay per summary in Telegram Stars. Summaries are generated by an AI model "
-                "from the video's captions and can contain mistakes. If a summary can't be "
-                "produced after payment, the stars are refunded automatically; otherwise "
+                "You pay a fee per summary in Telegram Stars; the AI model runs on your own API "
+                "key, so its usage is billed by your provider. Your key is stored encrypted, used "
+                "only for your own summaries, and deleted with /forgetkey. Summaries are generated "
+                "by an AI model from the video's captions and can contain mistakes. If a summary "
+                "can't be produced after payment, the stars are refunded automatically; otherwise "
                 f"refunds are at the owner's discretion via /paysupport ({SUPPORT}).")
         elif cmd == "/stats" and uid in ADMINS:
             await self.cmd_stats(chat_id)
@@ -215,17 +248,45 @@ class Bot:
             self.db.set_lang(uid, lang)
         await self.send(chat_id, f"OK, summaries will be in {self.lang_name(lang)}.")
 
+    async def cmd_key(self, chat_id, uid, provider, key):
+        status = await self.send(chat_id, f"🔑 Checking your {provider.name} key…")
+        try:
+            model = await provider.check_key(key)
+        except ProviderError as e:
+            await self.edit(chat_id, status and status["message_id"], f"🚫 Key not saved: {e}.")
+            return
+        self.db.set_key(uid, provider.name, key, model)
+        await self.edit(chat_id, status and status["message_id"],
+                        f"✅ Saved your {provider.name} key (…{key[-4:]}), model {model}.\n"
+                        f"Change the model with /model, e.g. /model {provider.examples.split(',')[0]}. "
+                        "Now send me a YouTube link.")
+
+    async def cmd_model(self, chat_id, uid, user, arg):
+        provider = PROVIDERS.get(user["provider"] or "")
+        key = self.db.api_key(user)
+        if not provider or not key:
+            await self.send(chat_id, "Set an API key first: paste it here as a message.")
+            return
+        if not arg:
+            await self.send(chat_id, f"Model: {user['model']} ({provider.name}).\n"
+                                     f"Change with /model <name>. Examples: {provider.examples}")
+            return
+        try:
+            model = await provider.check_model(key, arg.split()[0])
+        except ProviderError as e:
+            await self.send(chat_id, f"🚫 {e}")
+            return
+        self.db.set_model(uid, model)
+        await self.send(chat_id, f"OK, summaries will use {model}.")
+
     async def cmd_stats(self, chat_id):
         s = self.db.stats()
-        # rough cost at Opus 5.5 list prices ($4 in / $20 out per MTok), excluding cached reuse
-        cost = s["in_tok"] / 1e6 * 4 + s["out_tok"] / 1e6 * 20
         recent = "\n".join(
             f"{r['status']:<8} {r['price']}⭐ {r['name']} — {r['title'][:40]} [{r['id']}]"
             for r in self.db.recent_paid())
         await self.send(chat_id,
-            f"Users: {s['users']}\nSummaries: {s['done']} ({s['paid_done']} paid)\n"
-            f"Stars earned: {s['stars']} ⭐\nRefunded: {s['refunded']}, failed: {s['failed']}\n"
-            f"Tokens: {s['in_tok']:,} in / {s['out_tok']:,} out (≈ ${cost:.2f})\n\n"
+            f"Users: {s['users']} ({s['with_key']} with a key)\nSummaries: {s['done']} ({s['paid_done']} paid)\n"
+            f"Stars earned: {s['stars']} ⭐\nRefunded: {s['refunded']}, failed: {s['failed']}\n\n"
             f"Recent payments:\n{recent or '(none)'}")
 
     async def cmd_refund(self, chat_id, arg):
@@ -256,6 +317,11 @@ class Bot:
 
     async def request(self, msg: dict, user, url: str):
         chat_id, uid = msg["chat"]["id"], user["id"]
+        if not user["provider"] or not self.db.api_key(user):
+            await self.send(chat_id, "First send me your own AI API key (Anthropic, Gemini or "
+                                     "OpenRouter); /start explains where to get one.",
+                            reply_to=msg["message_id"])
+            return
         status = await self.send(chat_id, "🔎 Checking the video…", reply_to=msg["message_id"])
         sid = status["message_id"] if status else None
         try:
@@ -277,7 +343,8 @@ class Bot:
         jid = secrets.token_urlsafe(12)
         job = dict(id=jid, user_id=uid, chat_id=chat_id, msg_id=msg["message_id"],
                    video_id=video.id, url=video.url, title=video.title,
-                   duration=video.duration, lang=lang)
+                   duration=video.duration, lang=lang,
+                   provider=user["provider"], model=user["model"])
 
         free = uid in ADMINS or user["free_used"] < FREE_SUMMARIES
         if free:
@@ -294,7 +361,8 @@ class Bot:
         inv = await self.call(
             "sendInvoice", chat_id=chat_id,
             title="Video summary",
-            description=f"{video.title[:180]} ({mins} min) — summary in {self.lang_name(lang)}",
+            description=f"{video.title[:150]} ({mins} min), summary in {self.lang_name(lang)} "
+                        f"with {user['model']}"[:255],
             payload=jid, currency="XTR",
             prices=[{"label": "Summary", "amount": price}],
             reply_parameters={"message_id": msg["message_id"], "allow_sending_without_reply": True})
@@ -354,18 +422,24 @@ class Bot:
         sid = status["message_id"] if status else None
         try:
             async with self.sem:
-                text = self.db.summary(job["video_id"], job["lang"])
+                text = self.db.summary(job["video_id"], job["lang"], job["model"])
                 if text is None:
+                    user = self.db.c.execute("SELECT * FROM users WHERE id=?", (job["user_id"],)).fetchone()
+                    key = self.db.api_key(user)
+                    provider = PROVIDERS.get(job["provider"])
+                    if not key or not provider or user["provider"] != job["provider"]:
+                        raise ProviderError("your API key was removed or changed. Set it again and resend the link")
                     video = await self.get_video(job["video_id"])
-                    s = await summarize(video, self.lang_name(job["lang"]))
-                    log.info("summarized %s: %d in / %d out tokens", video.id, s.input_tokens, s.output_tokens)
+                    s = await summarize(video, self.lang_name(job["lang"]), provider, key, job["model"])
+                    log.info("summarized %s with %s: %d in / %d out tokens",
+                             video.id, s.model, s.input_tokens, s.output_tokens)
                     text = s.text
-                    self.db.save_summary(video.id, job["lang"], text, s.model, s.input_tokens, s.output_tokens)
+                    self.db.save_summary(video.id, job["lang"], job["model"], text, s.input_tokens, s.output_tokens)
             await self.deliver(job, text)
             self.db.update_job(job["id"], status="done")
             await self.delete(chat_id, sid)
         except Exception as e:
-            reason = str(e) if isinstance(e, (SummaryError, youtube.NoTranscript)) else "internal error"
+            reason = str(e) if isinstance(e, (ProviderError, youtube.NoTranscript)) else "internal error"
             log.exception("job %s failed", job["id"])
             self.db.update_job(job["id"], status="failed", error=str(e)[:500])
             await self.edit(chat_id, sid, f"❌ Sorry, the summary failed: {reason}.")
@@ -392,15 +466,18 @@ async def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    db = DB(DATA_DIR / "bot.db")
-    log.info("model %s, price %d⭐ + %d⭐/extra hour, max %gh, admins %s",
-             MODEL, PRICE, PRICE_EXTRA_HOUR, MAX_HOURS, sorted(ADMINS) or "none")
+    db = DB(DATA_DIR / "bot.db", Fernet(os.environ["KEY_ENCRYPTION_SECRET"]))
+    log.info("price %d⭐ + %d⭐/extra hour, max %gh, admins %s",
+             PRICE, PRICE_EXTRA_HOUR, MAX_HOURS, sorted(ADMINS) or "none")
 
     async with aiohttp.ClientSession() as s:
         bot = Bot(s, db)
         await bot.call("setMyCommands", commands=[
             {"command": "start", "description": "How it works and prices"},
+            {"command": "key", "description": "Your AI API key"},
+            {"command": "model", "description": "Which model writes the summaries"},
             {"command": "lang", "description": "Language of the summaries"},
+            {"command": "forgetkey", "description": "Delete your API key"},
             {"command": "paysupport", "description": "Help with payments"},
             {"command": "terms", "description": "Terms"},
         ])
