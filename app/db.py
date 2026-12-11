@@ -1,5 +1,6 @@
 """SQLite storage: users (with their encrypted API keys), paid jobs, and a summary cache."""
 
+import secrets
 import sqlite3
 import time
 from pathlib import Path
@@ -12,7 +13,7 @@ CREATE TABLE IF NOT EXISTS users (
     name TEXT,
     lang TEXT,              -- summary language override (NULL = Telegram's)
     free_used INTEGER NOT NULL DEFAULT 0,
-    provider TEXT,          -- Anthropic | Gemini | OpenRouter
+    provider TEXT,          -- Anthropic | Gemini | OpenRouter | OpenAI
     api_key BLOB,           -- Fernet-encrypted with KEY_ENCRYPTION_SECRET
     model TEXT,
     created REAL NOT NULL
@@ -37,6 +38,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     updated REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS jobs_charge ON jobs(charge_id);
+CREATE INDEX IF NOT EXISTS jobs_user ON jobs(user_id);
 CREATE TABLE IF NOT EXISTS summaries (
     video_id TEXT NOT NULL,
     lang TEXT NOT NULL,
@@ -57,6 +59,25 @@ class DB:
         self.c.row_factory = sqlite3.Row
         self.c.execute("PRAGMA journal_mode=WAL")
         self.c.executescript(SCHEMA)
+        self._migrate()
+
+    MIGRATIONS = {  # columns added after the first release
+        "users": {"audio": "INTEGER NOT NULL DEFAULT 1",  # send audio summaries
+                  "feed_token": "TEXT"},                  # secret part of the RSS URL
+        "jobs": {"channel": "TEXT",
+                 "audio": "INTEGER NOT NULL DEFAULT 0",   # audio requested for this job
+                 "tts": "TEXT",                           # OpenAI | Gemini | piper
+                 "audio_file": "TEXT", "audio_duration": "INTEGER", "audio_size": "INTEGER"},
+        "summaries": {"script": "TEXT"},                  # spoken version for TTS
+    }
+
+    def _migrate(self):
+        for table, cols in self.MIGRATIONS.items():
+            have = {r["name"] for r in self.c.execute(f"PRAGMA table_info({table})")}
+            for col, ddl in cols.items():
+                if col not in have:
+                    self.c.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+        self.c.execute("CREATE UNIQUE INDEX IF NOT EXISTS users_feed ON users(feed_token)")
 
     # users
     def touch_user(self, uid: int, name: str) -> sqlite3.Row:
@@ -65,6 +86,36 @@ class DB:
             "ON CONFLICT(id) DO UPDATE SET name=excluded.name",
             (uid, name, time.time()))
         return self.c.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+
+    def user(self, uid: int) -> sqlite3.Row | None:
+        return self.c.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+
+    def set_audio(self, uid: int, on: bool):
+        self.c.execute("UPDATE users SET audio=? WHERE id=?", (int(on), uid))
+
+    def feed_token(self, uid: int, reset: bool = False) -> str:
+        tok = self.user(uid)["feed_token"]
+        if reset or not tok:
+            tok = secrets.token_urlsafe(18)
+            self.c.execute("UPDATE users SET feed_token=? WHERE id=?", (tok, uid))
+        return tok
+
+    def user_by_feed(self, token: str) -> sqlite3.Row | None:
+        return self.c.execute("SELECT * FROM users WHERE feed_token=?", (token,)).fetchone()
+
+    def feed_items(self, uid: int, limit=100) -> list[sqlite3.Row]:
+        return self.c.execute(
+            "SELECT j.*, s.text AS summary FROM jobs j LEFT JOIN summaries s "
+            "ON s.video_id=j.video_id AND s.lang=lower(j.lang) AND s.model=j.model "
+            "WHERE j.user_id=? AND j.audio_file IS NOT NULL ORDER BY j.updated DESC LIMIT ?",
+            (uid, limit)).fetchall()
+
+    def existing_audio(self, video_id, lang, model, tts) -> sqlite3.Row | None:
+        """Audio already made for the same summary and voice (by anyone)."""
+        return self.c.execute(
+            "SELECT audio_file, audio_duration, audio_size FROM jobs WHERE video_id=? AND lower(lang)=lower(?) "
+            "AND model=? AND tts=? AND audio_file IS NOT NULL LIMIT 1",
+            (video_id, lang, model, tts)).fetchone()
 
     def set_lang(self, uid: int, lang: str | None):
         self.c.execute("UPDATE users SET lang=? WHERE id=?", (lang, uid))
@@ -131,12 +182,16 @@ class DB:
             "WHERE j.charge_id IS NOT NULL ORDER BY j.updated DESC LIMIT ?", (limit,)).fetchall()
 
     # summary cache
-    def summary(self, video_id: str, lang: str, model: str) -> str | None:
-        r = self.c.execute("SELECT text FROM summaries WHERE video_id=? AND lang=? AND model=?",
-                           (video_id, lang.lower(), model)).fetchone()
-        return r["text"] if r else None
+    def summary(self, video_id: str, lang: str, model: str) -> sqlite3.Row | None:
+        return self.c.execute("SELECT text, script FROM summaries WHERE video_id=? AND lang=? AND model=?",
+                              (video_id, lang.lower(), model)).fetchone()
 
-    def save_summary(self, video_id, lang, model, text, in_tok, out_tok):
+    def save_summary(self, video_id, lang, model, text, in_tok, out_tok, script=None):
         self.c.execute(
-            "INSERT OR REPLACE INTO summaries VALUES(?,?,?,?,?,?,?)",
-            (video_id, lang.lower(), model, text, in_tok, out_tok, time.time()))
+            "INSERT OR REPLACE INTO summaries(video_id, lang, model, text, input_tokens, output_tokens, "
+            "created, script) VALUES(?,?,?,?,?,?,?,?)",
+            (video_id, lang.lower(), model, text, in_tok, out_tok, time.time(), script))
+
+    def set_script(self, video_id, lang, model, script):
+        self.c.execute("UPDATE summaries SET script=? WHERE video_id=? AND lang=? AND model=?",
+                       (script, video_id, lang.lower(), model))

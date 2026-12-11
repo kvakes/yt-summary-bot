@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 640">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#5B3FE0"/><stop offset="1" stop-color="#E2507A"/>
+    </linearGradient>
+    <!-- play triangle, nudged right so it looks centred -->
+    <clipPath id="tri"><path d="M226 160 L502 320 L226 480 Z"/></clipPath>
+  </defs>
+  <rect width="640" height="640" fill="url(#bg)"/>
+  <!-- five text lines that together form the triangle: video in, text out -->
+  <g clip-path="url(#tri)" fill="#fff">
+    <rect x="200" y="160" width="320" height="44" rx="10"/>
+    <rect x="200" y="229" width="320" height="44" rx="10"/>
+    <rect x="200" y="298" width="320" height="44" rx="10"/>
+    <rect x="200" y="367" width="320" height="44" rx="10"/>
+    <rect x="200" y="436" width="320" height="44" rx="10"/>
+  </g>
+</svg>

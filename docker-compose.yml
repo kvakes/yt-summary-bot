@@ -6,3 +6,5 @@ services:
     env_file: .env
     volumes:
       - ${DATA_PATH:-./data}:/data
+    ports:
+      - "127.0.0.1:8096:8080"   # podcast feeds; Caddy serves them as BASE_URL

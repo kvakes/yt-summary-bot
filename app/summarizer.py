@@ -31,8 +31,30 @@ Add a short **Worth noting** section only if there is something the viewer shoul
 Scale length to the video: a few short bullets for a 5-minute clip, up to roughly 600 words for a multi-hour podcast. Don't pad. Don't open with "This video" filler or end with a closing remark."""
 
 
-async def summarize(video: Video, language: str, provider, key: str, model: str) -> Result:
-    """Raises providers.ProviderError with a user-facing message."""
+AUDIO_MARK = "===AUDIO==="
+AUDIO_PROMPT = f"""
+
+After the summary, write a line containing only {AUDIO_MARK} and then a second version of the same summary that a text-to-speech voice will read aloud as a short podcast episode. Same language as the summary. Open with one sentence naming the video and its channel, then tell the same content as natural spoken prose, the way a host would explain it to a friend. No bullets, timestamps, section labels, markdown, emoji or URLs; write numbers, units and abbreviations the way they are said aloud when that's ambiguous. Roughly the same length as the written summary."""
+
+
+def to_speech(text: str) -> str:
+    """Fallback spoken script from the written summary: drop the timestamp list and markup."""
+    lines = []
+    for line in text.splitlines():
+        if TS_RE.search(line):
+            continue
+        line = re.sub(r"\*\*(.+?)\*\*", r"\1.", line).lstrip("•-* ").strip()
+        if line and not line.endswith((".", "!", "?", ":")):
+            line += "."
+        if line:
+            lines.append(line)
+    return "\n".join(lines)
+
+
+async def summarize(video: Video, language: str, provider, key: str, model: str,
+                    audio: bool = False) -> tuple[Result, str | None]:
+    """Returns the result (text = written summary) and, if audio, a spoken script.
+    Raises providers.ProviderError with a user-facing message."""
     user = (
         f"Title: {video.title}\n"
         f"Channel: {video.channel}\n"
@@ -41,10 +63,13 @@ async def summarize(video: Video, language: str, provider, key: str, model: str)
         f"<transcript>\n{video.transcript}\n</transcript>\n\n"
         f"Write the summary in this language: {language}."
     )
-    res = await provider.run(key, model, SYSTEM, user)
+    res = await provider.run(key, model, SYSTEM + (AUDIO_PROMPT if audio else ""), user)
+    written, _, spoken = res.text.partition(AUDIO_MARK)
+    res.text = written.strip()
     if not res.text:
         raise ProviderError("the model returned an empty answer")
-    return res
+    script = spoken.strip() or (to_speech(res.text) if audio else None)
+    return res, script
 
 
 # ---------------------------------------------------------------- Telegram rendering

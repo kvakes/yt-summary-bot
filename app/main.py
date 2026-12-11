@@ -6,25 +6,35 @@ the model costs; the Stars fee is for the service.
 Flow: link -> fetch captions (free check) -> invoice in XTR -> pre_checkout_query
 (validated) -> successful_payment -> summary with the user's key -> reply. If anything
 fails after payment, the stars are refunded automatically.
+
+Audio: the summary is also read aloud (the user's OpenAI/Gemini key, else a local Piper
+voice for +1 star), sent to the chat as an audio file and added to the user's private
+podcast feed, served over HTTP by this same process.
 """
 
 import asyncio
 import html
+import json
 import logging
 import math
 import os
 import re
 import secrets
 import time
+from datetime import datetime, timezone
+from email.utils import format_datetime
 from pathlib import Path
+from xml.sax.saxutils import escape
 
 import aiohttp
+from aiohttp import web
 from cryptography.fernet import Fernet
 
 import youtube
 from db import DB
+import tts
 from providers import PROVIDERS, ProviderError, detect
-from summarizer import header_html, split_message, summarize, to_html
+from summarizer import header_html, split_message, summarize, to_html, to_speech
 
 log = logging.getLogger("ytsum")
 
@@ -43,6 +53,10 @@ FREE_SUMMARIES = int(os.environ.get("FREE_SUMMARIES", "1"))           # per new 
 SUPPORT = os.environ.get("SUPPORT_CONTACT", "the bot's owner")
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
 CONCURRENCY = int(os.environ.get("CONCURRENCY", "3"))
+AUDIO_STARS = int(os.environ.get("AUDIO_STARS", "1"))  # extra when the server's voice is used
+BASE_URL = os.environ.get("BASE_URL", "").rstrip("/")  # public URL of the feeds
+PORT = int(os.environ.get("PORT", "8080"))
+AUDIO_DIR = DATA_DIR / "audio"
 INVOICE_TTL = 24 * 3600
 
 API = f"https://api.telegram.org/bot{BOT_TOKEN}"
@@ -87,6 +101,28 @@ class Bot:
         if not data.get("ok"):
             log.warning("telegram %s failed: %s", method, data.get("description"))
             return None
+        return data.get("result")
+
+    async def send_audio(self, chat_id: int, path: Path, title: str, performer: str,
+                         duration: int, reply_to: int | None = None):
+        form = aiohttp.FormData()
+        form.add_field("chat_id", str(chat_id))
+        form.add_field("title", title[:64])
+        form.add_field("performer", performer[:64] or "Summary")
+        form.add_field("duration", str(duration))
+        if reply_to:
+            form.add_field("reply_parameters", json.dumps(
+                {"message_id": reply_to, "allow_sending_without_reply": True}))
+        form.add_field("audio", path.open("rb"), filename=f"{title[:60]}.mp3", content_type="audio/mpeg")
+        try:
+            async with self.s.post(f"{API}/sendAudio", data=form,
+                                   timeout=aiohttp.ClientTimeout(total=300)) as r:
+                data = await r.json()
+        except Exception:
+            log.exception("telegram sendAudio failed")
+            return None
+        if not data.get("ok"):
+            log.warning("telegram sendAudio failed: %s", data.get("description"))
         return data.get("result")
 
     async def send(self, chat_id: int, text: str, reply_to: int | None = None, parse_html=False):
@@ -181,10 +217,20 @@ class Bot:
                            "(A Claude or ChatGPT subscription doesn't include an API key; the API "
                            "is a separate pay-as-you-go account. Gemini is the free option.)\n"
                            "Just paste it here. I store it encrypted and delete your message.")
+            if not user["audio"]:
+                audio = "Audio versions are off (/audio on)."
+            elif user["provider"] in tts.OWN_KEY_TTS:
+                audio = f"Each summary also comes as audio, read with your {user['provider']} key."
+            else:
+                audio = (f"Each summary also comes as audio, read by the bot's own voice "
+                         f"(+{AUDIO_STARS} ⭐; /audio off to skip). With an OpenAI or Gemini key "
+                         "your key reads it instead, at no extra fee.")
+            if BASE_URL:
+                audio += " Listen in any podcast app with /feed."
             await self.send(chat_id,
                 "Send me a YouTube link and I'll tell you what's in the video: a short summary, "
                 "the key points and clickable timestamps.\n\n"
-                f"{keyline}\n\n"
+                f"{keyline}\n\n{audio}\n\n"
                 f"Fee, paid with Telegram Stars: {price_table()}{free}\n\n"
                 f"Summaries are written in {self.lang_name(self.lang_for(user, frm))}. "
                 "Change it with /lang, e.g. /lang German.\n\n"
@@ -201,6 +247,10 @@ class Bot:
             await self.send(chat_id, "🗑 Your API key is deleted from the bot.")
         elif cmd == "/model":
             await self.cmd_model(chat_id, uid, user, arg)
+        elif cmd == "/audio":
+            await self.cmd_audio(chat_id, uid, user, arg)
+        elif cmd == "/feed":
+            await self.cmd_feed(chat_id, uid, arg)
         elif cmd == "/lang":
             await self.cmd_lang(chat_id, uid, user, frm, arg)
         elif cmd == "/paysupport":
@@ -282,6 +332,28 @@ class Bot:
         self.db.set_model(uid, model)
         await self.send(chat_id, f"OK, summaries will use {model}.")
 
+    async def cmd_audio(self, chat_id, uid, user, arg):
+        if arg.lower() in ("on", "off"):
+            self.db.set_audio(uid, arg.lower() == "on")
+            await self.send(chat_id, f"Audio versions are now {arg.lower()}.")
+            return
+        state = "on" if user["audio"] else "off"
+        who = (f"read with your {user['provider']} key, no extra fee" if user["provider"] in tts.OWN_KEY_TTS
+               else f"read by the bot's own voice for +{AUDIO_STARS} ⭐")
+        await self.send(chat_id, f"Audio versions are {state} ({who}). Use /audio on or /audio off.")
+
+    async def cmd_feed(self, chat_id, uid, arg):
+        if not BASE_URL:
+            await self.send(chat_id, "Podcast feeds aren't set up on this bot yet.")
+            return
+        reset = arg.lower() in ("new", "reset")
+        url = f"{BASE_URL}/{self.db.feed_token(uid, reset=reset)}/feed.xml"
+        await self.send(chat_id,
+            ("🔄 New feed address; the old one no longer works.\n\n" if reset else "")
+            + f"Your private podcast feed with all your audio summaries:\n{url}\n\n"
+              "Add it in your podcast app via \"add by URL\" (Antenna, Pocket Casts, Overcast, "
+              "Apple Podcasts…). Anyone with this link can listen; /feed new makes a new one.")
+
     async def cmd_stats(self, chat_id):
         s = self.db.stats()
         recent = "\n".join(
@@ -343,11 +415,13 @@ class Bot:
             return
 
         lang = self.lang_for(user, msg.get("from", {}))
+        engine, audio_price = self.audio_plan(user, lang)
         jid = secrets.token_urlsafe(12)
         job = dict(id=jid, user_id=uid, chat_id=chat_id, msg_id=msg["message_id"],
-                   video_id=video.id, url=video.url, title=video.title,
+                   video_id=video.id, url=video.url, title=video.title, channel=video.channel,
                    duration=video.duration, lang=lang,
-                   provider=user["provider"], model=user["model"])
+                   provider=user["provider"], model=user["model"],
+                   audio=int(engine is not None), tts=engine)
 
         free = uid in ADMINS or user["free_used"] < FREE_SUMMARIES
         if free:
@@ -359,21 +433,34 @@ class Bot:
             return
 
         price = price_for(video.duration)
-        self.db.add_job(**job, price=price)
+        prices = [{"label": "Summary", "amount": price}]
+        if audio_price:
+            prices.append({"label": "Audio (bot's voice)", "amount": audio_price})
+        self.db.add_job(**job, price=price + audio_price)
         mins = max(1, round(video.duration / 60))
         inv = await self.call(
             "sendInvoice", chat_id=chat_id,
-            title="Video summary",
+            title="Video summary" + (" + audio" if engine else ""),
             description=f"{video.title[:150]} ({mins} min), summary in {self.lang_name(lang)} "
                         f"with {user['model']}"[:255],
             payload=jid, currency="XTR",
-            prices=[{"label": "Summary", "amount": price}],
+            prices=prices,
             reply_parameters={"message_id": msg["message_id"], "allow_sending_without_reply": True})
         if inv:
             await self.delete(chat_id, sid)
         else:
             self.db.update_job(jid, status="failed", error="sendInvoice failed")
             await self.edit(chat_id, sid, "🚫 Couldn't create the invoice, please try again later.")
+
+    def audio_plan(self, user, lang: str) -> tuple[str | None, int]:
+        """Which voice reads this user's summary, and the extra fee for it."""
+        if not user["audio"]:
+            return None, 0
+        if user["provider"] in tts.OWN_KEY_TTS:
+            return user["provider"], 0
+        if tts.PIPER.voice_for(lang):
+            return "piper", AUDIO_STARS
+        return None, 0  # no local voice for this language
 
     # ------------------------------------------------------------ payments
 
@@ -425,19 +512,23 @@ class Bot:
         sid = status["message_id"] if status else None
         try:
             async with self.sem:
-                text = self.db.summary(job["video_id"], job["lang"], job["model"])
-                if text is None:
-                    user = self.db.c.execute("SELECT * FROM users WHERE id=?", (job["user_id"],)).fetchone()
+                cached = self.db.summary(job["video_id"], job["lang"], job["model"])
+                if cached:
+                    text, script = cached["text"], cached["script"]
+                else:
+                    user = self.db.user(job["user_id"])
                     key = self.db.api_key(user)
                     provider = PROVIDERS.get(job["provider"])
                     if not key or not provider or user["provider"] != job["provider"]:
                         raise ProviderError("your API key was removed or changed. Set it again and resend the link")
                     video = await self.get_video(job["video_id"])
-                    s = await summarize(video, self.lang_name(job["lang"]), provider, key, job["model"])
+                    s, script = await summarize(video, self.lang_name(job["lang"]), provider, key,
+                                                job["model"], audio=bool(job["audio"]))
                     log.info("summarized %s with %s: %d in / %d out tokens",
                              video.id, s.model, s.input_tokens, s.output_tokens)
                     text = s.text
-                    self.db.save_summary(video.id, job["lang"], job["model"], text, s.input_tokens, s.output_tokens)
+                    self.db.save_summary(video.id, job["lang"], job["model"], text,
+                                         s.input_tokens, s.output_tokens, script)
             await self.deliver(job, text)
             self.db.update_job(job["id"], status="done")
             await self.delete(chat_id, sid)
@@ -450,9 +541,56 @@ class Bot:
                 await self.refund(job, "summary failed")
             elif job["price"] == 0 and job["user_id"] not in ADMINS:
                 self.db.c.execute("UPDATE users SET free_used=MAX(0, free_used-1) WHERE id=?", (job["user_id"],))
+            return
+        if job["audio"]:
+            # the text is delivered and the job is done; audio is a separate, best-effort step
+            await self.make_audio(self.db.job(job["id"]), script or to_speech(text))
+
+    async def make_audio(self, job, script: str):
+        chat_id = job["chat_id"]
+        status = await self.send(chat_id, "🎧 Recording the audio version…")
+        sid = status["message_id"] if status else None
+        engine, note = job["tts"], ""
+        try:
+            if prev := self.db.existing_audio(job["video_id"], job["lang"], job["model"], engine):
+                fname, dur, size = prev["audio_file"], prev["audio_duration"], prev["audio_size"]
+            else:
+                AUDIO_DIR.mkdir(parents=True, exist_ok=True)
+                fname = f"{job['id']}.mp3"
+                out = AUDIO_DIR / fname
+                if engine in tts.OWN_KEY_TTS:
+                    user = self.db.user(job["user_id"])
+                    try:
+                        key = self.db.api_key(user)
+                        if not key or user["provider"] != engine:
+                            raise ProviderError(f"your {engine} key was removed or changed")
+                        await tts.OWN_KEY_TTS[engine].speak(script, job["lang"], out, key)
+                    except ProviderError as e:
+                        if not tts.PIPER.voice_for(job["lang"]):
+                            raise
+                        log.warning("job %s: %s TTS failed (%s), using piper", job["id"], engine, e)
+                        note = f"\n(Your {engine} key couldn't make audio: {e}. Used the bot's voice instead.)"
+                        engine = "piper"
+                        await tts.PIPER.speak(script, job["lang"], out)
+                else:
+                    await tts.PIPER.speak(script, job["lang"], out)
+                dur, size = tts.duration(out), out.stat().st_size
+            self.db.update_job(job["id"], tts=engine, audio_file=fname, audio_duration=dur, audio_size=size)
+            await self.delete(chat_id, sid)
+            sent = await self.send_audio(chat_id, AUDIO_DIR / fname, job["title"], job["channel"] or "",
+                                         dur, reply_to=job["msg_id"])
+            if not sent:
+                raise RuntimeError("couldn't upload the audio to Telegram")
+            if note:
+                await self.send(chat_id, note.strip())
+        except Exception as e:
+            reason = str(e) if isinstance(e, ProviderError) else "internal error"
+            log.exception("audio for job %s failed", job["id"])
+            await self.edit(chat_id, sid, f"⚠️ The audio version failed ({reason}). "
+                                          "The text summary above is complete.")
 
     async def deliver(self, job, text: str):
-        body = header_html(job["title"], job["url"], "", job["duration"]) + "\n\n" + to_html(text, job["video_id"])
+        body = header_html(job["title"], job["url"], job["channel"] or "", job["duration"]) + "\n\n" + to_html(text, job["video_id"])
         reply_to = job["msg_id"]
         for part in split_message(body):
             if not await self.send(job["chat_id"], part, reply_to=reply_to, parse_html=True):
@@ -461,6 +599,61 @@ class Bot:
                 if not await self.send(job["chat_id"], plain, reply_to=reply_to):
                     raise RuntimeError("couldn't send the summary to Telegram")
             reply_to = None
+
+
+# ---------------------------------------------------------------- podcast feed
+
+def render_feed(user, items) -> str:
+    tok = user["feed_token"]
+    out = []
+    for j in items:
+        pub = format_datetime(datetime.fromtimestamp(j["updated"], timezone.utc))
+        summary = re.sub(r"\*\*(.+?)\*\*", r"\1", j["summary"] or "")
+        desc = f"{j['channel'] or ''}\n{j['url']}\n\n{summary}".strip()
+        out.append(f"""    <item>
+      <title>{escape(j['title'])}</title>
+      <guid isPermaLink="false">ytsum:{escape(j['id'])}</guid>
+      <link>{escape(j['url'])}</link>
+      <pubDate>{pub}</pubDate>
+      <description>{escape(desc)}</description>
+      <itunes:author>{escape(j['channel'] or '')}</itunes:author>
+      <itunes:duration>{j['audio_duration'] or 0}</itunes:duration>
+      <itunes:image href="https://i.ytimg.com/vi/{escape(j['video_id'])}/hqdefault.jpg"/>
+      <enclosure url="{BASE_URL}/{tok}/audio/{escape(j['id'])}.mp3" length="{j['audio_size'] or 0}" type="audio/mpeg"/>
+    </item>""")
+    return f"""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd">
+  <channel>
+    <title>Video summaries</title>
+    <link>{BASE_URL}</link>
+    <description>Audio summaries of YouTube videos, made by Smrz Bot on Telegram</description>
+    <itunes:author>Smrz Bot</itunes:author>
+    <itunes:block>Yes</itunes:block>
+{chr(10).join(out)}
+  </channel>
+</rss>
+"""
+
+
+async def handle_feed(req: web.Request) -> web.Response:
+    db = req.app["db"]
+    user = db.user_by_feed(req.match_info["token"])
+    if not user:
+        raise web.HTTPNotFound()
+    return web.Response(text=render_feed(user, db.feed_items(user["id"])),
+                        content_type="application/rss+xml")
+
+
+async def handle_audio(req: web.Request) -> web.StreamResponse:
+    db = req.app["db"]
+    user = db.user_by_feed(req.match_info["token"])
+    job = db.job(req.match_info["jid"])
+    if not user or not job or job["user_id"] != user["id"] or not job["audio_file"]:
+        raise web.HTTPNotFound()
+    path = AUDIO_DIR / Path(job["audio_file"]).name
+    if not path.is_file():
+        raise web.HTTPNotFound()
+    return web.FileResponse(path, headers={"Content-Type": "audio/mpeg"})  # handles Range requests
 
 
 # ---------------------------------------------------------------- main
@@ -473,6 +666,21 @@ async def main():
     log.info("price %d⭐ + %d⭐/extra hour, max %gh, admins %s",
              PRICE, PRICE_EXTRA_HOUR, MAX_HOURS, sorted(ADMINS) or "none")
 
+    try:
+        await asyncio.to_thread(tts.PIPER.load_catalog)
+    except Exception:
+        log.exception("couldn't load the Piper voice list; local audio is off until restart")
+
+    app = web.Application()
+    app["db"] = db
+    app.router.add_get("/{token}/feed.xml", handle_feed)
+    app.router.add_get("/{token}/audio/{jid}.mp3", handle_audio)
+    app.router.add_get("/healthz", lambda r: web.Response(text="ok"))
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "0.0.0.0", PORT).start()
+    log.info("feeds served on :%d as %s", PORT, BASE_URL or "(BASE_URL not set)")
+
     async with aiohttp.ClientSession() as s:
         bot = Bot(s, db)
         await bot.call("setMyCommands", commands=[
@@ -480,6 +688,8 @@ async def main():
             {"command": "key", "description": "Your AI API key"},
             {"command": "model", "description": "Which model writes the summaries"},
             {"command": "lang", "description": "Language of the summaries"},
+            {"command": "audio", "description": "Audio versions on or off"},
+            {"command": "feed", "description": "Your podcast feed of audio summaries"},
             {"command": "forgetkey", "description": "Delete your API key"},
             {"command": "paysupport", "description": "Help with payments"},
             {"command": "terms", "description": "Terms"},
