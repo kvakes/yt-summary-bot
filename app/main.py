@@ -386,7 +386,15 @@ class Bot:
                 del self.videos[k]
         if url_or_id in self.videos:
             return self.videos[url_or_id][1]
-        v = await asyncio.to_thread(youtube.fetch, url_or_id)
+        for wait in (15, 45, None):  # YouTube's bot check is usually lifted within a minute
+            try:
+                v = await asyncio.to_thread(youtube.fetch, url_or_id)
+                break
+            except youtube.BotCheck:
+                if wait is None:
+                    raise
+                log.warning("YouTube bot check for %s; retrying in %ds", url_or_id, wait)
+                await asyncio.sleep(wait)
         self.videos[v.id] = (now, v)
         return v
 
@@ -403,6 +411,12 @@ class Bot:
             video = await self.get_video(url)
         except youtube.NoTranscript as e:
             await self.edit(chat_id, sid, f"🚫 {e} Nothing was charged.")
+            return
+        except youtube.BotCheck:
+            log.error("YouTube bot check persisted for %s", url)
+            await self.edit(chat_id, sid, "🚫 YouTube is temporarily refusing requests from this server "
+                                          "(its anti-bot check). Please try again in a few minutes. "
+                                          "Nothing was charged.")
             return
         except Exception as e:
             log.exception("fetch failed: %s", url)
@@ -533,7 +547,10 @@ class Bot:
             self.db.update_job(job["id"], status="done")
             await self.delete(chat_id, sid)
         except Exception as e:
-            reason = str(e) if isinstance(e, (ProviderError, youtube.NoTranscript)) else "internal error"
+            if isinstance(e, youtube.BotCheck):
+                reason = "YouTube is temporarily refusing requests from the server; try again in a few minutes"
+            else:
+                reason = str(e) if isinstance(e, (ProviderError, youtube.NoTranscript)) else "internal error"
             log.exception("job %s failed", job["id"])
             self.db.update_job(job["id"], status="failed", error=str(e)[:500])
             await self.edit(chat_id, sid, f"❌ Sorry, the summary failed: {reason}.")

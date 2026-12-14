@@ -13,6 +13,10 @@ class NoTranscript(Exception):
     """The video has no captions we can use."""
 
 
+class BotCheck(Exception):
+    """YouTube asked us to sign in to prove we're not a bot (IP-based, usually temporary)."""
+
+
 @dataclass
 class Video:
     id: str
@@ -82,7 +86,12 @@ def fetch(url: str) -> Video:
     opts = {"quiet": True, "no_warnings": True, "skip_download": True, "noplaylist": True,
             "extract_flat": "in_playlist"}
     with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=False)
+        try:
+            info = ydl.extract_info(url, download=False)
+        except yt_dlp.utils.DownloadError as e:
+            if "not a bot" in str(e) or "Sign in to confirm" in str(e):
+                raise BotCheck() from e
+            raise
         if info.get("_type") == "playlist":
             raise NoTranscript("That's a playlist; send a link to a single video.")
         if info.get("is_live"):
